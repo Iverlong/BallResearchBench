@@ -1,6 +1,6 @@
 # BallResearchBench
 
-BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要给出起止时间，并判断结果是 `hit` 还是 `miss`。本仓库提供视频预处理、VIA 标注转换、单视频评分和批量评分工具。视频、标注、预测和结果保存在仓库外。
+BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要给出起止时间，并判断结果是 `hit` 还是 `miss`。本仓库提供视频预处理、VIA 标注转换、真实标注统计、单视频评分和批量评分工具。视频、标注、预测和结果保存在仓库外。
 
 ## 评估工作流
 
@@ -9,6 +9,7 @@ BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要�
                                 ├─ VIA 人工标注 → 转换为标准答案 CSV
                                 ├─ Agent 独立运行 → 预测 CSV
                                 └─ 提取编码尺寸、旋转角度、显示尺寸和时长 → 元数据与时长清单
+标准答案 + 视频元数据 → 标注质量检查 → 事件统计与数据集总表
 标准答案 + 预测 + 时长清单 → 时间匹配 → 分类评分 → 视频均分
 ```
 
@@ -16,10 +17,11 @@ BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要�
 |---|---|---|
 | [extract_video_metadata.py](extract_video_metadata.py) | 单个原视频或原视频目录 | 无音轨视频副本、元数据和时长清单 |
 | [convert_via_annotations.py](convert_via_annotations.py) | 单份 VIA 时段标注 CSV 或包含多份导出的目录 | 按视频 ID 归档的四列标准答案 CSV |
+| [analyze_ground_truth.py](analyze_ground_truth.py) | 视频元数据和标准答案根目录 | 每段视频的真实事件统计、标注检查报告、数据集总表 |
 | [event_level_evaluator.py](event_level_evaluator.py) | 同一视频的一份或多份预测、一份标注、视频总秒数 | 单次评分，可选保存逐事件匹配明细 |
 | [batch_event_level_evaluator.py](batch_event_level_evaluator.py) | 包含视频清单、标注和各组预测的目录 | 所有单次评分、每个视频的三次均分和参数记录 |
 
-以下命令从仓库根目录执行，使用 Python 3.8 或更新版本。视频预处理需要在命令行中能运行 `ffmpeg` 和 `ffprobe`。VIA 转换只使用 Python 标准库。运行评分脚本前安装依赖。
+以下命令从仓库根目录执行，使用 Python 3.8 或更新版本。视频预处理需要在命令行中能运行 `ffmpeg` 和 `ffprobe`。VIA 转换和真实标注统计只使用 Python 标准库。运行评分脚本前安装依赖。
 
 ```bash
 python -m pip install numpy pandas scipy
@@ -60,7 +62,7 @@ python extract_video_metadata.py ../incoming/camera.mov ../data --video-id clip_
 
 首次导入请使用新的输出目录，避免覆盖已有时长清单。重复运行命令时，脚本按视频 ID 追加条目，已有视频校验一致后直接复用，内容冲突时停止。旧版 JSON 缺少显示字段时，脚本从已验证的无音轨副本补全 CSV 和 JSON。仅补全字段时，视频文件和时长清单保持不变。
 
-导入不限制视频数量，批量评分仍按第 3 步的固定规模执行。
+导入不限制视频数量，批量评分仍按第 4 步的固定规模执行。
 
 ## 2. 将人工标注转换为标准答案
 
@@ -82,7 +84,7 @@ python convert_via_annotations.py ../via/clip_demo.csv ../data/answer
 
 ### 批量转换
 
-使用目录作为第一个参数会递归扫描 CSV。普通预测文件和已转换的四列文件会被跳过。转换器支持任意数量的视频，批量评分器的固定规模限制见第 3 步。
+使用目录作为第一个参数会递归扫描 CSV。普通预测文件和已转换的四列文件会被跳过。转换器支持任意数量的视频，批量评分器的固定规模限制见第 4 步。
 
 ```bash
 python convert_via_annotations.py ../via ../data/answer --durations ../data/视频时长.txt --dry-run
@@ -109,7 +111,35 @@ python convert_via_annotations.py ../via ../data/answer --id-map ../data/id_map.
 
 重复执行会跳过内容相同的标准答案。如果同名文件内容不同，默认停止。确认要替换时可先加 `--overwrite --dry-run` 核对计划，再保留 `--overwrite` 并去掉 `--dry-run`。
 
-## 3. 准备预测并运行评分
+## 3. 统计真实标注与检查质量
+
+统计只需第 1 步的元数据和第 2 步的标准答案，无需读取视频或 Agent 的预测。第一条命令统计元数据中登记的所有视频，第二条只检查指定视频。每次运行都会重新生成所选范围的报告，单视频试跑请使用独立的输出目录。
+
+```bash
+python analyze_ground_truth.py ../data/video_metadata.json ../data/answer ../reports/ground_truth
+python analyze_ground_truth.py ../data/video_metadata.json ../data/answer ../reports/check_demo --video-id clip_demo
+```
+
+第一个参数也可以是 `video_metadata.csv` 或含 `video_metadata.json` 的目录。脚本用 `video_id` 关联 `answer/<视频ID>/` 下唯一的 `*_converted.csv`，找不到时使用该目录下唯一的 CSV。类别取自元数据的 `sport`，总时长取自 `duration`。
+
+| 文件 | 内容 |
+|---|---|
+| `ground_truth_statistics.csv` 和 `.json` | 每段通过格式检查的视频一行，含次数、比例、时长、间隔和覆盖率 |
+| `annotation_quality_report.csv` | 每个问题一行，按视频 ID、标注文件、CSV 行号和事件编号定位 |
+| `dataset_manifest.csv` 和 `.json` | 将视频参数和标注统计合并，每个视频一行，包括发生错误的视频及其状态 |
+
+**统计口径**
+
+- `hit_count` 和 `miss_count` 统计真实尝试成功与失败的次数。两类比例各以总尝试数为分母。每分钟尝试数以整段视频时长为分母。所有时长单位为秒，比例在 0 到 1 之间。
+- `hit_duration`、`miss_duration` 和 `total_event_duration` 逐条相加。`event_coverage_duration` 对重叠时段只计算一次，除以视频总时长得到覆盖率。`background_duration` 为总时长减去实际覆盖时长。
+- `mean_event_gap` 先合并相接或重叠的区间，再计算相邻区间之间的平均空档，排除片头和片尾。`std_event_duration` 使用样本标准差。分母为零、样本不足或没有间隔时，相应字段在 CSV 中留空，JSON 中为 `null`。
+
+**质量报告**
+
+- `ok` 表示检查通过。`review` 表示有待复核的标注，事件仍全部参与统计。检查项包括重复编号、重复事件、区间重叠、开始时间乱序和少见的事件时长。每段视频至少有 4 个事件且四分位距 IQR 大于零时，使用该视频的时长分布标记低于 Q1 − 1.5 × IQR 或高于 Q3 + 1.5 × IQR 的事件，仅供人工复核。
+- `error` 表示标注文件缺失或不唯一、字段错误、标签非法、区间无效或越界等。该视频保留在总表中，统计值留空。其他视频继续处理，报告写完后脚本返回非零状态。只有合法表头且没有数据行的文件表示零次尝试。脚本不会修改标注。
+
+## 4. 准备预测并运行评分
 
 标准答案与预测均采用 UTF-8 CSV，每行表示一次尝试。推荐使用以下表头。
 
@@ -161,7 +191,7 @@ python batch_event_level_evaluator.py ../data ../reports/batch
 
 输出目录应与输入目录分开。重复使用同一输出目录会覆盖其中的同名结果文件。
 
-## 4. 事件匹配与评分
+## 5. 事件匹配与评分
 
 1. 两个时间区间的交集时长除以并集时长，得到时间交并比 tIoU。批处理固定使用 `tIoU ≥ 0.5`。
 2. 在满足阈值的候选中，使用匈牙利算法做全局一对一匹配，使匹配对的 tIoU 总和最大。匹配阶段只看时间。
@@ -169,7 +199,7 @@ python batch_event_level_evaluator.py ../data ../reports/batch
 4. 分别计算两类的精确率、召回率和 F1。分母为零的指标按零处理。默认单次分数为 `(F1_hit + F1_miss) / 2`。
 5. `S_none` 衡量标注无事件时段中预测也没有事件的时长占比，仅用于诊断，不计入最终分数。
 
-## 5. 从单次评分到汇总
+## 6. 从单次评分到汇总
 
 | 批处理输出 | 内容 |
 |---|---|
