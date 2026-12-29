@@ -1,198 +1,309 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""批量运行 event_level_evaluator.py，并按 task / 配置 / 视频汇总三次均分。"""
-
-from __future__ import annotations
+"""自动发现任务、配置和视频，增量评估多个 tIoU 阈值并按任务排名。"""
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import re
-from dataclasses import asdict
+import tempfile
+from collections import Counter
+from dataclasses import asdict, fields
 from pathlib import Path
-from statistics import fmean
-from typing import Dict, Iterable, List, Sequence
+
+import scipy
 
 import event_level_evaluator as evaluator
+from benchmark_inputs import discover_groups, load_videos, manifest_path
+from score_summaries import markdown_summary, summarize
 
 
-TASKS = ("task1", "task2", "task3")
-CONFIGURATIONS = ("minimax", "opencode", "codex", "claude")
-DURATION_RE = re.compile(r"^\s*([A-Za-z0-9_]+)\s+(\d+(?:\.\d+)?)\s*秒?\s*$")
-NUMBER_RE = re.compile(r"(\d+)")
+DEFAULT_CONFIG = Path(__file__).with_name("benchmark_config.json")
+RUN_COLUMNS = ["task", "configuration", "video", "run_number", "run_file",
+               "video_duration", "gt_file", "tiou_threshold"]
+METRICS = [field.name for field in fields(evaluator.EvaluationResult)
+           if field.name != "prediction_file"]
 
 
-def natural_key(path: Path) -> List[object]:
-    return [int(part) if part.isdigit() else part.lower() for part in NUMBER_RE.split(path.name)]
+def read_config(path=None, root=None, output_dir=None):
+    """配置文件中的相对路径从该文件所在目录解析，命令行位置参数优先。"""
+    legacy_cli = path is None and root is not None
+    path = (path or DEFAULT_CONFIG).resolve()
+    config = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(config, dict):
+        raise ValueError("配置文件必须是 JSON 对象")
+    if legacy_cli:
+        config.pop("manifest", None)
+        config.pop("predictions", None)
+    opts, execution = config["evaluation"], config["execution"]
+    if not isinstance(opts, dict) or not isinstance(execution, dict):
+        raise ValueError("evaluation 和 execution 须为 JSON 对象")
+    thresholds = opts["tiou_thresholds"]
+    if (not isinstance(thresholds, list) or not thresholds
+            or any(type(t) not in (int, float) or not 0 < t <= 1 for t in thresholds)
+            or len(set(thresholds)) != len(thresholds)
+            or type(opts["primary_tiou"]) not in (int, float)
+            or opts["primary_tiou"] not in thresholds):
+        raise ValueError("tIoU 阈值须在 (0, 1] 内、互不重复且包含主阈值")
+    weights = [opts["hit_weight"], opts["miss_weight"]]
+    if (any(type(w) not in (int, float) or not 0 <= w <= 1 for w in weights)
+            or not math.isclose(sum(weights), 1.0, rel_tol=0, abs_tol=1e-12)):
+        raise ValueError("hit 和 miss 权重须非负且和为 1")
+    if type(opts["expected_runs"]) is not int or opts["expected_runs"] < 1:
+        raise ValueError("expected_runs 须为正整数")
+    if any(type(execution[key]) is not bool for key in ("incremental", "continue_on_error")):
+        raise ValueError("execution 参数须为布尔值")
+    for key in ("benchmark", "dataset_version", "evaluation_version"):
+        if not isinstance(config[key], str) or not config[key].strip():
+            raise ValueError(f"{key} 须为非空字符串")
+    if not isinstance(config.get("sports", {}), dict):
+        raise ValueError("sports 须为视频 ID 到球类的映射")
+    for key in ("data_root", "output_dir", "manifest", "predictions"):
+        if key in config:
+            config[key] = (path.parent / config[key]).resolve()
+    if root is not None:
+        config["data_root"] = root.resolve()
+    if output_dir is not None:
+        config["output_dir"] = output_dir.resolve()
+    return config
 
 
-def load_durations(path: Path) -> Dict[str, float]:
-    durations: Dict[str, float] = {}
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        match = DURATION_RE.match(line)
-        if not match:
-            raise ValueError(f"视频时长文件第 {line_number} 行格式无效：{line!r}")
-        video, seconds = match.groups()
-        if video in durations:
-            raise ValueError(f"视频时长重复：{video}")
-        durations[video] = float(seconds)
-    if len(durations) != 13:
-        raise ValueError(f"视频时长应有 13 项，实际为 {len(durations)} 项")
-    return durations
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def write_csv(path: Path, rows: Sequence[Dict[str, object]]) -> None:
-    if not rows:
-        raise ValueError(f"没有可写入的数据：{path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
-        writer.writeheader()
-        writer.writerows(rows)
+def load_cache(path):
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (ValueError, OSError):
+        return {}
 
 
-def validate_score(value: float, label: str) -> None:
-    if not math.isfinite(value) or not 0.0 <= value <= 1.0:
-        raise ValueError(f"{label} 超出 [0, 1]：{value}")
+def load_checked(path, duration):
+    events = evaluator.load_events(path)
+    for event in events:
+        if event.end > duration:
+            raise ValueError(f"第 {event.source_row} 行结束时间 {event.end} 超过视频时长 {duration}")
+    return events
 
 
-def evaluate_all(root: Path) -> Dict[str, object]:
-    durations = load_durations(root / "视频时长.txt")
-    videos = list(durations)
-    expected_videos = set(videos)
-    answer_root = root / "answer"
+def prediction_files(folder):
+    if folder.is_symlink() or folder.resolve() != folder:
+        raise ValueError("预测目录不支持链接")
+    if not folder.exists():
+        return []
+    if not folder.is_dir():
+        raise ValueError("预测路径应为目录")
+    files = [p for p in folder.iterdir() if p.suffix.lower() == ".csv" and p.is_file()]
+    if any(p.is_symlink() or p.resolve() != p for p in files):
+        raise ValueError("预测文件不支持链接")
 
-    gt_csvs: Dict[str, Path] = {}
-    gt_events: Dict[str, Sequence[evaluator.Event]] = {}
-    for video in videos:
-        gt_csv = evaluator.resolve_gt_csv(answer_root / video)
-        gt_csvs[video] = gt_csv
-        gt_events[video] = evaluator.load_events(gt_csv)
+    def natural_key(p):
+        parts = re.split(r"(\d+)", p.name.lower())
+        return [int(x) if i % 2 else x for i, x in enumerate(parts)], p.name
 
-    run_rows: List[Dict[str, object]] = []
-    average_rows: List[Dict[str, object]] = []
+    return sorted(files, key=natural_key)
 
-    for task in TASKS:
-        for configuration in CONFIGURATIONS:
-            task_dir = root / f"{task}_{configuration}"
-            if not task_dir.is_dir():
-                raise FileNotFoundError(f"缺少任务目录：{task_dir}")
-            actual_videos = {path.name for path in task_dir.iterdir() if path.is_dir()}
-            if actual_videos != expected_videos:
-                raise ValueError(
-                    f"{task_dir} 视频目录不完整；缺少={sorted(expected_videos - actual_videos)}，"
-                    f"多余={sorted(actual_videos - expected_videos)}"
-                )
 
-            for video in videos:
-                pred_dir = task_dir / video
-                prediction_csvs = sorted(pred_dir.glob("*.csv"), key=natural_key)
-                if len(prediction_csvs) != 3:
-                    raise ValueError(f"{pred_dir} 应有 3 个预测 CSV，实际为 {len(prediction_csvs)} 个")
+def score_file(path, info, opts, engine, previous, current):
+    """同一份预测只构建一次 tIoU 矩阵。不同阈值分别做全局匹配。"""
+    identity = [engine, info["gt_digest"], digest(path), info["duration"],
+                opts["hit_weight"], opts["miss_weight"]]
+    results, updates = {}, {}
+    matrix = None
+    misses = 0
+    for threshold in opts["tiou_thresholds"]:
+        key = hashlib.sha256(json.dumps([identity, threshold]).encode()).hexdigest()
+        result = previous.get(key)
+        if (not isinstance(result, dict) or result.keys() != set(METRICS)
+                or any(type(v) not in (float, int) or not math.isfinite(v)
+                       for v in result.values()) or not 0 <= result["final_score"] <= 1):
+            if matrix is None:
+                events = load_checked(path, info["duration"])
+                matrix = evaluator.build_tiou_matrix(info["events"], events)
+            scored, _ = evaluator.evaluate_pair(
+                info["events"], events, path, info["duration"], threshold,
+                opts["hit_weight"], opts["miss_weight"],
+                tiou_matrix=matrix, include_match_rows=False,
+            )
+            if not 0 <= scored.final_score <= 1:
+                raise ArithmeticError(f"分数超出 [0, 1] 范围 {scored.final_score}")
+            result = asdict(scored)
+            del result["prediction_file"]
+            misses += 1
+        results[threshold] = result
+        updates[key] = result
+    current.update(updates)
+    return results, misses
 
-                video_runs: List[Dict[str, object]] = []
-                for run_number, prediction_csv in enumerate(prediction_csvs, 1):
-                    pred_events = evaluator.load_events(prediction_csv)
-                    result, _ = evaluator.evaluate_pair(
-                        gt_events=gt_events[video],
-                        pred_events=pred_events,
-                        prediction_file=prediction_csv,
-                        video_duration=durations[video],
-                        tiou_threshold=0.5,
-                        hit_weight=0.50,
-                        miss_weight=0.50,
-                    )
-                    result_values = asdict(result)
-                    validate_score(result.final_score, str(prediction_csv))
-                    row: Dict[str, object] = {
-                        "task": task,
-                        "configuration": configuration,
-                        "video": video,
-                        "run_number": run_number,
-                        "run_file": prediction_csv.name,
-                        "video_duration": durations[video],
-                        "gt_file": gt_csvs[video].name,
-                    }
-                    row.update(result_values)
-                    run_rows.append(row)
-                    video_runs.append(row)
 
-                average_score = fmean(float(row["final_score"]) for row in video_runs)
-                validate_score(average_score, f"{task}/{configuration}/{video} average")
-                average_rows.append(
-                    {
-                        "task": task,
-                        "configuration": configuration,
-                        "video": video,
-                        "video_duration": durations[video],
-                        "run1_file": video_runs[0]["run_file"],
-                        "run1_score": video_runs[0]["final_score"],
-                        "run2_file": video_runs[1]["run_file"],
-                        "run2_score": video_runs[1]["final_score"],
-                        "run3_file": video_runs[2]["run_file"],
-                        "run3_score": video_runs[2]["final_score"],
-                        "average_score": average_score,
-                        "average_f1_hit": fmean(float(row["f1_hit"]) for row in video_runs),
-                        "average_f1_miss": fmean(float(row["f1_miss"]) for row in video_runs),
-                        "average_s_none": fmean(float(row["s_none"]) for row in video_runs),
-                    }
-                )
-
-    if len(run_rows) != 468:
-        raise ValueError(f"单次结果应为 468 条，实际为 {len(run_rows)} 条")
-    if len(average_rows) != 156:
-        raise ValueError(f"视频均分应为 156 条，实际为 {len(average_rows)} 条")
-
-    return {
-        "metadata": {
-            "evaluator": str(root / "event_level_evaluator.py"),
-            "duration_file": str(root / "视频时长.txt"),
-            "answer_root": str(answer_root),
-            "tiou_threshold": 0.5,
-            "hit_weight": 0.50,
-            "miss_weight": 0.50,
-            "s_none_in_final_score": False,
-            "tasks": list(TASKS),
-            "configurations": list(CONFIGURATIONS),
-            "videos": videos,
-            "run_count": len(run_rows),
-            "average_count": len(average_rows),
-        },
-        "run_rows": run_rows,
-        "average_rows": average_rows,
+def evaluate_video(task, config, video, folder, info, options, engine, previous, current):
+    opts = options["evaluation"]
+    expected = opts["expected_runs"]
+    tolerate = options["execution"]["continue_on_error"]
+    base = {"task": task, "configuration": config, "video": video}
+    errors, runs = [], []
+    completed = recomputed = 0
+    try:
+        files = prediction_files(folder)
+    except (ValueError, OSError) as exc:
+        if not tolerate:
+            raise
+        files = []
+        errors.append(str(exc))
+    if info["gt_error"]:
+        errors.append(info["gt_error"])
+    if len(files) > expected:
+        errors.append(f"预测数量超过预期 {len(files)}/{expected}，请检查重复文件")
+    if errors:
+        status = "invalid"
+    elif not files:
+        status = "missing"
+    else:
+        for number, path in enumerate(files, 1):
+            try:
+                scores, misses = score_file(path, info, opts, engine, previous, current)
+            except (OSError, ValueError, ArithmeticError, csv.Error, KeyError) as exc:
+                if not tolerate:
+                    raise
+                errors.append(f"{path.name} - {exc}")
+                continue
+            completed += 1
+            recomputed += misses
+            for threshold, result in scores.items():
+                runs.append({
+                    **base, "run_number": number, "run_file": path.name,
+                    "video_duration": info["duration"], "gt_file": info["gt_path"].name,
+                    "tiou_threshold": threshold, "prediction_file": str(path), **result,
+                })
+        status = "failed" if errors else "complete" if completed == expected else "partial"
+    if status in ("missing", "partial"):
+        errors.append(f"预测数量不足 {completed}/{expected}")
+    if status != "complete" and not tolerate:
+        raise ValueError(f"{folder} {status} {' / '.join(errors)}")
+    report = {
+        **base, "status": status, "gt_status": info["gt_status"],
+        "found_files": len(files), "completed_runs": completed, "expected_runs": expected,
+        "coverage": completed / expected, "issues": " | ".join(errors),
     }
+    return report, runs, recomputed
 
 
-def main() -> int:
+def evaluate_all(options):
+    root, output = options["data_root"], options["output_dir"]
+    opts = options["evaluation"]
+    manifest = manifest_path(root, options.get("manifest"))
+    videos = load_videos(root, manifest, options.get("sports", {}))
+    groups = discover_groups(root, options.get("predictions"))
+    protected = [root / "answer", options.get("predictions", root / "predictions"),
+                 *groups.values()]
+    if output == root or any(p == output or p in output.parents for p in protected):
+        raise ValueError("请把输出目录与数据、标注和预测目录分开")
+    for info in videos.values():
+        if info["gt_error"]:
+            continue
+        try:
+            info["gt_digest"] = digest(info["gt_path"])
+            info["events"] = load_checked(info["gt_path"], info["duration"])
+        except (OSError, ValueError, ArithmeticError, csv.Error, KeyError) as exc:
+            if not options["execution"]["continue_on_error"]:
+                raise
+            info.update(gt_status="error", gt_error=str(exc))
+
+    engine = {
+        "version": options["evaluation_version"],
+        "source_sha256": digest(Path(evaluator.__file__)),
+        "numpy": evaluator.np.__version__, "pandas": evaluator.pd.__version__,
+        "scipy": scipy.__version__,
+    }
+    previous = {}
+    if options["execution"]["incremental"]:
+        previous = load_cache(output / "cache" / "scores.json")
+    current, statuses = {}, {}
+    report, runs, unlisted = [], [], []
+    misses = 0
+    for (task, config), group in groups.items():
+        for folder in sorted(group.iterdir()):
+            if folder.is_dir() and not folder.name.startswith(".") and folder.name not in videos:
+                unlisted.append(str(folder))
+        for video, info in videos.items():
+            row, results, count = evaluate_video(
+                task, config, video, group / video, info, options, engine, previous, current,
+            )
+            statuses[task, config, video] = row["status"]
+            report.append(row)
+            runs.extend(results)
+            misses += count
+
+    tables = summarize(runs, videos, groups, opts["tiou_thresholds"], opts["primary_tiou"],
+                       opts["expected_runs"], statuses)
+    meta = {
+        "benchmark": options["benchmark"], "dataset_version": options["dataset_version"],
+        "evaluation_version": options["evaluation_version"], "engine": engine,
+        "manifest": str(manifest), "manifest_sha256": digest(manifest),
+        "execution": options["execution"], **opts, "s_none_in_final_score": False,
+        "tasks": sorted({t for t, c in groups}), "configurations": sorted({c for t, c in groups}),
+        "groups": len(groups), "videos": list(videos),
+        "sports": {v: info["sport"] for v, info in videos.items()},
+        "review_videos": [v for v, info in videos.items() if info["gt_status"] == "review"],
+        "run_count": sum(r["completed_runs"] for r in report),
+        "score_count": len(runs), "average_count": len(tables["video_scores"]),
+        "cache_hits": len(runs) - misses, "recomputed": misses,
+        "status_counts": dict(Counter(statuses.values())), "unlisted_folders": unlisted,
+    }
+    return {"metadata": meta, "run_scores": runs, **tables, "evaluation_report": report}, current
+
+
+def write_outputs(output, payload, cache):
+    """先完整写入临时目录，再替换本轮的同名文件。仅保留当前输入的缓存。"""
+    output.mkdir(parents=True, exist_ok=True)
+    empty_headers = {
+        "run_scores": RUN_COLUMNS + ["prediction_file"] + METRICS,
+        "leaderboard": ["rank", *payload["overall_scores"][0].keys()],
+    }
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        stage = Path(tmp)
+        (stage / "summary.md").write_text(markdown_summary(payload), encoding="utf-8")
+        for name, rows in payload.items():
+            if name == "metadata":
+                continue
+            with (stage / f"{name}.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0]) if rows else empty_headers[name])
+                writer.writeheader()
+                writer.writerows(rows)
+        for name, data in [("evaluation_results.json", payload), ("scores.json", cache)]:
+            with (stage / name).open("w", encoding="utf-8") as handle:
+                json.dump(data, handle, ensure_ascii=False, allow_nan=False, indent=2)
+        (output / "cache").mkdir(exist_ok=True)
+        (stage / "scores.json").replace(output / "cache" / "scores.json")
+        for file in stage.iterdir():
+            file.replace(output / file.name)
+
+
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("root", type=Path)
-    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("root", type=Path, nargs="?", help="数据目录，可覆盖配置文件")
+    parser.add_argument("output_dir", type=Path, nargs="?", help="输出目录，可覆盖配置文件")
+    parser.add_argument("--config", type=Path, help="JSON 配置文件")
+    parser.add_argument("--no-cache", action="store_true", help="忽略已有缓存并重新计算")
     args = parser.parse_args()
-
-    root = args.root.resolve()
-    output_dir = args.output_dir.resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    payload = evaluate_all(root)
-    json_path = output_dir / "event_level_scores.json"
-    run_csv_path = output_dir / "event_level_run_scores.csv"
-    average_csv_path = output_dir / "event_level_video_average_scores.csv"
-
-    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    write_csv(run_csv_path, payload["run_rows"])
-    write_csv(average_csv_path, payload["average_rows"])
-
-    print(json.dumps({
-        "run_count": payload["metadata"]["run_count"],
-        "average_count": payload["metadata"]["average_count"],
-        "json": str(json_path),
-        "run_csv": str(run_csv_path),
-        "average_csv": str(average_csv_path),
-    }, ensure_ascii=False, indent=2))
-    return 0
+    try:
+        options = read_config(args.config, args.root, args.output_dir)
+        if args.no_cache:
+            options["execution"]["incremental"] = False
+        payload, cache = evaluate_all(options)
+        write_outputs(options["output_dir"], payload, cache)
+    except (OSError, ValueError, KeyError, TypeError, ArithmeticError, csv.Error) as exc:
+        parser.error(str(exc))
+    meta = payload["metadata"]
+    print(json.dumps({"output_dir": str(options["output_dir"]), **meta},
+                     ensure_ascii=False, indent=2))
+    return 1 if set(meta["status_counts"]) & {"invalid", "failed"} else 0
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要�
                                 ├─ Agent 独立运行 → 预测 CSV
                                 └─ 提取编码尺寸、旋转角度、显示尺寸和时长 → 元数据与时长清单
 标准答案 + 视频元数据 → 标注质量检查 → 事件统计与数据集总表
-标准答案 + 预测 + 时长清单 → 时间匹配 → 分类评分 → 视频均分
+数据集总表 + 标准答案 + 预测 → 各阈值独立匹配和评分 → 视频均分 → 球类、总体和任务榜单
 ```
 
 | 入口 | 输入 | 输出 |
@@ -19,7 +19,7 @@ BallResearchBench 按事件评估球类视频中的尝试。每次尝试需要�
 | [convert_via_annotations.py](convert_via_annotations.py) | 单份 VIA 时段标注 CSV 或包含多份导出的目录 | 按视频 ID 归档的四列标准答案 CSV |
 | [analyze_ground_truth.py](analyze_ground_truth.py) | 视频元数据和标准答案根目录 | 每段视频的真实事件统计、标注检查报告、数据集总表 |
 | [event_level_evaluator.py](event_level_evaluator.py) | 同一视频的一份或多份预测、一份标注、视频总秒数 | 单次评分，可选保存逐事件匹配明细 |
-| [batch_event_level_evaluator.py](batch_event_level_evaluator.py) | 包含视频清单、标注和各组预测的目录 | 所有单次评分、每个视频的三次均分和参数记录 |
+| [batch_event_level_evaluator.py](batch_event_level_evaluator.py) | 包含视频清单、标注和各组预测的目录 | 多阈值单次评分、视频和球类均分、总体对照、任务榜单与运行报告 |
 
 以下命令从仓库根目录执行，使用 Python 3.8 或更新版本。视频预处理需要在命令行中能运行 `ffmpeg` 和 `ffprobe`。VIA 转换和真实标注统计只使用 Python 标准库。运行评分脚本前安装依赖。
 
@@ -62,7 +62,7 @@ python extract_video_metadata.py ../incoming/camera.mov ../data --video-id clip_
 
 首次导入请使用新的输出目录，避免覆盖已有时长清单。重复运行命令时，脚本按视频 ID 追加条目，已有视频校验一致后直接复用，内容冲突时停止。旧版 JSON 缺少显示字段时，脚本从已验证的无音轨副本补全 CSV 和 JSON。仅补全字段时，视频文件和时长清单保持不变。
 
-导入不限制视频数量，批量评分仍按第 4 步的固定规模执行。
+追加视频后，为新视频准备标准答案和预测，再重新执行第 3、4 步。
 
 ## 2. 将人工标注转换为标准答案
 
@@ -84,7 +84,7 @@ python convert_via_annotations.py ../via/clip_demo.csv ../data/answer
 
 ### 批量转换
 
-使用目录作为第一个参数会递归扫描 CSV。普通预测文件和已转换的四列文件会被跳过。转换器支持任意数量的视频，批量评分器的固定规模限制见第 4 步。
+使用目录作为第一个参数会递归扫描 CSV。普通预测文件和已转换的四列文件会被跳过。转换和评分都支持任意数量的视频。
 
 ```bash
 python convert_via_annotations.py ../via ../data/answer --durations ../data/视频时长.txt --dry-run
@@ -167,33 +167,58 @@ python event_level_evaluator.py ../data/task1_codex/clip_demo ../data/answer/cli
 
 ### 批量评估
 
-批处理读取以下目录结构。尖括号代表需要替换的名称。
+第 3 步的全量 `dataset_manifest.json` 定义本轮视频范围。每个任务下按配置建目录，配置名可以包含模型、智能体和版本。以下目录结构仅作示例。
 
 ```text
 ../data/
-├── 视频时长.txt
-├── answer/<视频ID>/*_converted.csv
-└── <task>_<配置>/<视频ID>/
-    ├── 1.csv
-    ├── 2.csv
-    └── 3.csv
+├── answer/clip_demo/clip_demo_converted.csv
+└── predictions/
+    ├── task1/agent_model_v1/clip_demo/
+    │   ├── 1.csv
+    │   ├── 2.csv
+    │   └── 3.csv
+    └── new_task/agent_model_v2/clip_demo/...
+../reports/
+├── ground_truth/dataset_manifest.json
+└── evaluation/                         # 评分脚本生成
 ```
 
-- `视频时长.txt` 每行填写一个视频 ID 和总秒数，用空白分隔，例如 `clip_demo 120`。ID 可包含英文字母、数字和下划线。
-- 每段视频使用一份标准答案。脚本优先查找唯一的 `*_converted.csv`，找不到时使用目录中唯一的 CSV。
-- 三个 task 是并列的实验条件。`task1` 提供基础任务和输出要求，`task2` 增加判定与排除规则，`task3` 进一步允许外部检索与工具辅助分析。
-- 四个配置目录后缀为 `minimax`、`opencode`、`codex`、`claude`。例如 `task1_codex` 表示基础条件下的 Codex 配置。
-- 当前批处理固定检查 3 种条件、4 种配置和 13 个不同的视频 ID。每个实验目录都要包含清单中的全部视频，每段视频恰有 3 份预测 CSV。运行序号按文件名自然排序分配。有单份预测或不完整的实验目录时，可用单视频入口。
+```bash
+python batch_event_level_evaluator.py --config benchmark_config.json
+```
+
+[默认配置](benchmark_config.json) 直接使用前面示例的目录。复制一份到本地即可修改，配置里的相对路径以该 JSON 所在目录为基准。
+
+| 参数 | 含义 |
+|---|---|
+| `data_root`、`manifest`、`output_dir` | 数据目录、全量清单和单独的输出目录。清单支持 JSON 数组和 CSV，读取 `video_id`、`duration`、`sport`、`annotation_file`、`status` |
+| `predictions`（可选） | 指定后只扫描该预测目录下的 `任务/配置/视频ID/`。默认还兼容旧布局 |
+| `dataset_version`、`evaluation_version` | 记录本次数据和评估版本。发布新的数据集时更新前者，改变评分规则时更新后者 |
+| `evaluation.tiou_thresholds`、`primary_tiou` | 默认同时计算 0.1、0.3、0.5、0.7，主榜使用其中的 0.5 |
+| `evaluation.hit_weight`、`miss_weight` | 两类 F1 的权重，默认各为 0.5，加起来须为 1 |
+| `evaluation.expected_runs` | 每个任务、配置、视频预期的预测份数，默认 3，文件按名称自然排序 |
+| `execution.incremental` | 默认复用未变的单次评分。设为 false 或在命令后加 `--no-cache` 会全量重算并刷新缓存 |
+| `execution.continue_on_error` | 默认记录单个视频或预测的问题并继续。设为 false 时遇到不完整或异常输入立即停止 |
+
+**日常更新**
+
+- 增加视频时，更新视频元数据和标注，重新生成全量清单。用清单中的 ID 存放各组新预测。清单外的视频目录记在 JSON 的 `unlisted_folders` 中，不参与评分。
+- 增加模型或任务时，直接添加对应的配置或任务目录。新旧布局不能同时出现同一个任务和配置。已有任务条件可继续使用 `task1`（基础要求）、`task2`（增加判定和排除规则）、`task3`（进一步允许外部检索与工具辅助分析）。
+- 执行同一条批处理命令即可更新。标注、预测内容、时长、阈值、权重、评估版本、评分器源码和依赖版本参与缓存校验。新增阈值只需补算该阈值。汇总和榜单始终按当次清单与目录重建。需要保留之前的发布结果时请使用新的输出目录。
+
+**兼容原有目录**
+
+原来的 `task1_codex/<视频ID>/*.csv` 等目录可以继续使用。默认同时扫描数据根目录的 `task开头的任务名_配置名` 目录和 `predictions/`，旧布局只按第一个下划线拆分。任务名包含下划线时请使用新布局。
 
 ```bash
 python batch_event_level_evaluator.py ../data ../reports/batch
 ```
 
-输出目录应与输入目录分开。重复使用同一输出目录会覆盖其中的同名结果文件。
+以上位置参数写法从数据目录读取 `dataset_manifest.json`，找不到时读取 `视频时长.txt`。自定义配置也可直接将 `manifest` 设为旧时长文件，每行由视频 ID 和总秒数组成，例如 `clip_demo 120`。没有类别信息时，可在配置顶层加 `"sports": {"clip_demo": "basketball"}`。仍然缺失时归入 `unclassified`，解读球类等权分前请核对分类。标准答案仍优先使用唯一的 `*_converted.csv`，没有时使用该视频目录内唯一的 CSV。
 
 ## 5. 事件匹配与评分
 
-1. 两个时间区间的交集时长除以并集时长，得到时间交并比 tIoU。批处理固定使用 `tIoU ≥ 0.5`。
+1. 两个时间区间的交集时长除以并集时长，得到时间交并比 tIoU。同一对标注和预测只需计算一次 tIoU 矩阵，每个阈值分别筛选 `tIoU ≥ 阈值` 的候选。
 2. 在满足阈值的候选中，使用匈牙利算法做全局一对一匹配，使匹配对的 tIoU 总和最大。匹配阶段只看时间。
 3. 匹配后判断类别。类别相同计一次 TP。错类在真实类别计一次 FN，在预测类别计一次 FP。未匹配的标注计 FN，未匹配的预测计 FP。
 4. 分别计算两类的精确率、召回率和 F1。分母为零的指标按零处理。默认单次分数为 `(F1_hit + F1_miss) / 2`。
@@ -201,12 +226,26 @@ python batch_event_level_evaluator.py ../data ../reports/batch
 
 ## 6. 从单次评分到汇总
 
+先看输出目录里的 `summary.md`。它以百分制展示各任务和配置在各阈值下的分数。CSV 与 JSON 保留 0 到 1 的原始精度。
+
 | 批处理输出 | 内容 |
 |---|---|
-| `event_level_run_scores.csv` | 各次预测的文件名、事件数、匹配数、分类指标和 `final_score` |
-| `event_level_video_average_scores.csv` | 同一 task、配置和视频的三次文件名、单次得分与算术平均值 `average_score` |
-| `event_level_scores.json` | `metadata` 记录参数，`run_rows` 和 `average_rows` 对应两张表 |
+| `run_scores.csv` | 每份有效预测在每个阈值下的事件数、匹配数、分类指标和 `final_score` |
+| `video_scores.csv` | 各次文件名和分数、有效运行的算术均值、样本标准差、状态和覆盖率 |
+| `sport_scores.csv` | 各球类内对视频均分等权平均 |
+| `overall_scores.csv` | 每个阈值下的视频等权分 `average_score` 和球类等权分 `sport_macro_score` |
+| `threshold_scores.csv` | 一行一个任务和配置，`tiou_*` 为视频等权分，`sport_macro_*` 为球类等权分 |
+| `leaderboard.csv` | 只对完整配置按主阈值的视频等权分在各任务内降序排名，精确同分并列 |
+| `evaluation_report.csv` | 逐组逐视频列出标注状态、预测份数、成功次数、覆盖率和异常原因 |
+| `evaluation_results.json` | 版本、参数、清单路径和摘要、缓存命中数、重算数及所有 CSV 对应的记录 |
+| `cache/scores.json` | 当次有效输入的单次评分缓存，删除后下次将全量重算 |
 
-批处理到视频均分为止。后续汇总时，在同一条件和配置下对各视频均分等权平均，得到总体分数。分球类统计时，先按球类分组，再对组内视频等权平均。保留原始精度到最后一步，按百分制展示时乘 100 并保留两位小数。
+视频等权分对每个视频的均分取平均。球类等权分先计算每种球类的均分，再对这些均分取平均。两者在各球类视频数量不同时可能不同。视频层的标准差基于各次得分，球类和总体层的标准差基于视频均分，少于两个样本时留空。
 
-评估输出可能包含本机绝对路径。请将原始视频、标注、预测、ID 映射、时长清单与生成的报告放在代码仓库之外。
+**覆盖率和错误处理**
+
+- `complete` 表示份数达标且全部评分成功。`partial` 和 `missing` 分别表示份数不足和没有预测。`invalid` 表示标准答案不可用、输入路径异常或预测过多。`failed` 表示有预测评分失败。标注状态 `review` 保留并参与评估，`error` 不参与。标注和预测的事件结束时间都不能超过视频时长。
+- 覆盖率为成功份数除以预期份数。缺失值留空，部分结果只按已有分数汇总，缺少整个球类时球类等权分留空。预测过多时整组视频跳过，防止挑选部分预测。所有不完整配置都不入榜。
+- 默认遇到 `invalid` 或 `failed` 会写完报告并返回退出码 1。只有缺失或部分完成时仍可增量更新，退出码为 0。清单格式错误、目录冲突等会直接停止，返回退出码 2。
+
+评估输出可能包含本机绝对路径。请将原始视频、标注、预测、ID 映射、时长清单、本地配置与生成的报告放在代码仓库之外。

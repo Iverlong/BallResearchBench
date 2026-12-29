@@ -1,0 +1,19 @@
+{
+  "benchmark": "BallResearchBench",
+  "dataset_version": "1.0",
+  "evaluation_version": "1.0",
+  "data_root": "../data",
+  "manifest": "../reports/ground_truth/dataset_manifest.json",
+  "output_dir": "../reports/evaluation",
+  "evaluation": {
+    "tiou_thresholds": [0.1, 0.3, 0.5, 0.7],
+    "primary_tiou": 0.5,
+    "hit_weight": 0.5,
+    "miss_weight": 0.5,
+    "expected_runs": 3
+  },
+  "execution": {
+    "incremental": true,
+    "continue_on_error": true
+  }
+}

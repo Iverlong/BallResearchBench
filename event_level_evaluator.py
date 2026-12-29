@@ -296,12 +296,16 @@ def global_one_to_one_match(
     gt_events: Sequence[Event],
     pred_events: Sequence[Event],
     tiou_threshold: float,
+    *,
+    tiou_matrix: Optional[np.ndarray] = None,
 ) -> Tuple[List[Match], np.ndarray]:
     """
     对所有 GT × Prediction 计算 tIoU，并使用 Hungarian algorithm 最大化总 tIoU。
     低于阈值的边权置为 0，最终不会保留为有效匹配。
     """
-    matrix = build_tiou_matrix(gt_events, pred_events)
+    matrix = tiou_matrix if tiou_matrix is not None else build_tiou_matrix(gt_events, pred_events)
+    if matrix.shape != (len(gt_events), len(pred_events)):
+        raise ValueError("tIoU 矩阵与事件数量不一致")
     if matrix.size == 0:
         return [], matrix
 
@@ -474,8 +478,13 @@ def evaluate_pair(
     tiou_threshold: float,
     hit_weight: float,
     miss_weight: float,
+    *,
+    tiou_matrix: Optional[np.ndarray] = None,
+    include_match_rows: bool = True,
 ) -> Tuple[EvaluationResult, List[Dict[str, object]]]:
-    matches, _ = global_one_to_one_match(gt_events, pred_events, tiou_threshold)
+    matches, _ = global_one_to_one_match(
+        gt_events, pred_events, tiou_threshold, tiou_matrix=tiou_matrix
+    )
     metrics, correct_label_matches = score_matches(gt_events, pred_events, matches)
     s_none = calculate_non_event_score(gt_events, pred_events, video_duration)
 
@@ -516,7 +525,8 @@ def evaluate_pair(
         final_score=final_score,
     )
 
-    match_rows = build_match_rows(gt_events, pred_events, matches, prediction_file)
+    match_rows = (build_match_rows(gt_events, pred_events, matches, prediction_file)
+                  if include_match_rows else [])
     return result, match_rows
 
 
