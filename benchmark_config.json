@@ -1,5 +1,5 @@
 {
-  "benchmark": "BallResearchBench",
+  "benchmark": "OnTheBallBench",
   "dataset_version": "1.0",
   "evaluation_version": "1.0",
   "data_root": "../data",

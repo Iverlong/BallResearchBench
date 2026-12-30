@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将单个 VIA 时段标注 CSV 或整个目录转换为 BallResearchBench 标准答案。"""
+"""将单个 VIA 时段标注 CSV 或整个目录转换为 OnTheBallBench 标准答案。"""
 
 import argparse
 import csv

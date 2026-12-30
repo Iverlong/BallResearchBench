@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-BallResearchBench 事件级评价脚本
+OnTheBallBench 事件级评价脚本
 
 评价协议：
 1. 计算所有 GT 事件与所有预测事件之间的时间 IoU（tIoU）。
